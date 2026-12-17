@@ -1,7 +1,31 @@
 import React, { useState, useEffect } from 'react';
-import { Plus, Minus, Coins, Calculator, RotateCcw, ChevronRight, ChevronLeft, Trophy, X, Check, AlertTriangle, Banknote, Briefcase, Trash2 } from 'lucide-react';
+import { Plus, Minus, Coins, Calculator, RotateCcw, ChevronRight, ChevronLeft, Trophy, X, Check, AlertTriangle, Banknote, Briefcase, Trash2, ScrollText, ChevronDown, ChevronUp } from 'lucide-react';
 
 const TOLERANCE = 10; // סטייה מותרת בשקלים בעת פיצול
+// סכומי הוספה מהירה: ה-buy-in הרגיל + 100, 150, 200 (בלי כפילויות, ממוין)
+const QUICK_AMOUNTS = (base) => [...new Set([base, 100, 150, 200].filter(a => a > 0))].sort((a, b) => a - b);
+const AUDIT_PREVIEW = 6; // כמה רשומות להציג ביומן לפני "הצג הכל"
+
+// תוויות לסוגי הרשומות ביומן
+const AUDIT_LABELS = {
+  start: 'רישום פתיחה',
+  join: 'הצטרף באמצע',
+  buyin: 'הוסיף',
+  undo: 'ביטול רישום',
+  left: 'יצא מהמשחק',
+  return: 'חזר למשחק',
+  delete: 'החזיר הכל והלך',
+};
+
+const formatTime = (iso) => {
+  try {
+    return new Date(iso).toLocaleTimeString('he-IL', { hour: '2-digit', minute: '2-digit' });
+  } catch (e) {
+    return '';
+  }
+};
+
+const newId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
 export default function PokerNight() {
   const [stage, setStage] = useState('home'); // home, setup, game, cashout, settlement
@@ -19,6 +43,14 @@ export default function PokerNight() {
   const [midGameName, setMidGameName] = useState('');
   const [midGameAmount, setMidGameAmount] = useState('');
   const [loading, setLoading] = useState(true);
+  const [auditLog, setAuditLog] = useState([]); // יומן: { id, time, playerId, playerName, type, amount, total }
+  const [auditExpanded, setAuditExpanded] = useState(false);
+  const [auditFilter, setAuditFilter] = useState(null); // playerId או null לכולם
+
+  // רישום פעולה ביומן
+  const logEvent = (entry) => {
+    setAuditLog(prev => [...prev, { id: newId(), time: new Date().toISOString(), ...entry }]);
+  };
 
   // טעינה מ-localStorage
   useEffect(() => {
@@ -31,6 +63,7 @@ export default function PokerNight() {
         setDefaultBuyIn(data.defaultBuyIn || 50);
         setCashWinners(data.cashWinners || []);
         setBriefcaseCash(data.briefcaseCash ?? '');
+        setAuditLog(data.auditLog || []);
       }
     } catch (e) {
       // אין משחק שמור
@@ -43,10 +76,25 @@ export default function PokerNight() {
     if (loading) return;
     try {
       localStorage.setItem('poker_current_game', JSON.stringify({
-        stage, players, defaultBuyIn, cashWinners, briefcaseCash
+        stage, players, defaultBuyIn, cashWinners, briefcaseCash, auditLog
       }));
     } catch (e) {}
-  }, [stage, players, defaultBuyIn, cashWinners, briefcaseCash, loading]);
+  }, [stage, players, defaultBuyIn, cashWinners, briefcaseCash, auditLog, loading]);
+
+  // תחילת משחק - נרשמים רישומי הפתיחה של כל השחקנים
+  const startGame = () => {
+    const now = new Date().toISOString();
+    setAuditLog(players.map(p => ({
+      id: newId(),
+      time: now,
+      playerId: p.id,
+      playerName: p.name,
+      type: 'start',
+      amount: p.buyIns[0],
+      total: p.buyIns[0],
+    })));
+    setStage('game');
+  };
 
   const addPlayer = () => {
     const name = newPlayerName.trim();
@@ -71,12 +119,14 @@ export default function PokerNight() {
     const amount = Number(midGameAmount) || defaultBuyIn;
     if (!name || amount <= 0) return;
     if (players.some(p => p.name === name)) return;
+    const id = Date.now();
     setPlayers([...players, {
-      id: Date.now(),
+      id,
       name,
       buyIns: [amount],
       chips: null,
     }]);
+    logEvent({ playerId: id, playerName: name, type: 'join', amount, total: amount });
     setMidGameName('');
     setMidGameAmount('');
     setAddPlayerOpen(false);
@@ -84,21 +134,28 @@ export default function PokerNight() {
 
   const addBuyIn = (playerId, amount) => {
     if (!amount || amount <= 0) return;
+    const player = players.find(p => p.id === playerId);
+    if (!player) return;
+    const newTotal = player.buyIns.reduce((a, b) => a + b, 0) + amount;
     setPlayers(players.map(p =>
       p.id === playerId
         ? { ...p, buyIns: [...p.buyIns, amount] }
         : p
     ));
+    logEvent({ playerId, playerName: player.name, type: 'buyin', amount, total: newTotal });
   };
 
   const undoLastBuyIn = (playerId) => {
     const player = players.find(p => p.id === playerId);
     if (player.buyIns.length <= 1) return;
+    const removed = player.buyIns[player.buyIns.length - 1];
+    const newTotal = player.buyIns.reduce((a, b) => a + b, 0) - removed;
     setPlayers(players.map(p =>
       p.id === playerId
         ? { ...p, buyIns: p.buyIns.slice(0, -1) }
         : p
     ));
+    logEvent({ playerId, playerName: player.name, type: 'undo', amount: -removed, total: newTotal });
   };
 
   // שחקן יצא באמצע - מסמן אותו כ"יצא", אבל אפשר עדיין לערוך את הסכום הסופי שלו
@@ -113,15 +170,19 @@ export default function PokerNight() {
         setPlayers(prev => prev.map(p =>
           p.id === playerId ? { ...p, chips: totalBuyIn, leftEarly: true } : p
         ));
+        logEvent({ playerId, playerName: player.name, type: 'left', amount: 0, total: totalBuyIn });
         setConfirmDialog(null);
       }
     });
   };
 
   const unmarkLeftEarly = (playerId) => {
+    const player = players.find(p => p.id === playerId);
+    if (!player) return;
     setPlayers(players.map(p =>
       p.id === playerId ? { ...p, chips: null, leftEarly: false } : p
     ));
+    logEvent({ playerId, playerName: player.name, type: 'return', amount: 0, total: player.buyIns.reduce((a, b) => a + b, 0) });
   };
 
   // מחיקת שחקן באמצע המשחק - רק אם החזיר בדיוק את מה שרשם.
@@ -136,6 +197,8 @@ export default function PokerNight() {
       destructive: true,
       onConfirm: () => {
         setPlayers(prev => prev.filter(p => p.id !== playerId));
+        logEvent({ playerId, playerName: player.name, type: 'delete', amount: -totalBuyIn, total: 0 });
+        if (auditFilter === playerId) setAuditFilter(null);
         setConfirmDialog(null);
       }
     });
@@ -169,6 +232,9 @@ export default function PokerNight() {
         setPlayers([]);
         setCashWinners([]);
         setBriefcaseCash('');
+        setAuditLog([]);
+        setAuditFilter(null);
+        setAuditExpanded(false);
         try {
           localStorage.removeItem('poker_current_game');
         } catch (e) {}
@@ -259,6 +325,97 @@ export default function PokerNight() {
   };
 
   const transfers = stage === 'settlement' ? calculateTransfers() : null;
+
+  // תצוגת היומן - החדש ביותר למעלה, עם סינון לפי שחקן
+  const renderAuditLog = () => {
+    const filtered = auditFilter ? auditLog.filter(e => e.playerId === auditFilter) : auditLog;
+    const ordered = [...filtered].reverse();
+    const visible = auditExpanded ? ordered : ordered.slice(0, AUDIT_PREVIEW);
+    // שחקנים שמופיעים ביומן (כולל כאלה שנמחקו)
+    const logPlayers = [];
+    auditLog.forEach(e => {
+      if (!logPlayers.some(lp => lp.id === e.playerId)) logPlayers.push({ id: e.playerId, name: e.playerName });
+    });
+    const filterName = auditFilter ? logPlayers.find(lp => lp.id === auditFilter)?.name : null;
+
+    return (
+      <div className="bg-stone-900/30 border border-amber-900/20 rounded-sm p-4 mb-6">
+        <div className="flex items-center justify-between mb-3">
+          <div className="flex items-center gap-2">
+            <ScrollText size={18} className="text-amber-400" />
+            <h3 className="text-amber-200 font-semibold">יומן רישומים</h3>
+            <span className="text-xs text-stone-500">({filtered.length})</span>
+          </div>
+          {filterName && (
+            <button
+              onClick={() => setAuditFilter(null)}
+              className="text-xs text-stone-400 hover:text-amber-200 flex items-center gap-1 border border-stone-700 px-2 py-0.5 rounded-sm"
+            >
+              {filterName}
+              <X size={12} />
+            </button>
+          )}
+        </div>
+
+        {logPlayers.length > 1 && (
+          <div className="flex gap-1.5 flex-wrap mb-3">
+            <button
+              onClick={() => setAuditFilter(null)}
+              className={`text-xs px-2.5 py-1 rounded-sm border transition ${!auditFilter ? 'bg-amber-800/60 border-amber-700 text-amber-50' : 'border-stone-700 text-stone-400 hover:text-amber-100'}`}
+            >
+              כולם
+            </button>
+            {logPlayers.map(lp => (
+              <button
+                key={lp.id}
+                onClick={() => setAuditFilter(auditFilter === lp.id ? null : lp.id)}
+                className={`text-xs px-2.5 py-1 rounded-sm border transition ${auditFilter === lp.id ? 'bg-amber-800/60 border-amber-700 text-amber-50' : 'border-stone-700 text-stone-400 hover:text-amber-100'}`}
+              >
+                {lp.name}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {ordered.length === 0 ? (
+          <p className="text-stone-600 text-center py-3 text-sm">עוד אין רישומים</p>
+        ) : (
+          <div className="space-y-1">
+            {visible.map(e => {
+              const isNeg = e.amount < 0;
+              const isNeutral = e.amount === 0;
+              return (
+                <div key={e.id} className="flex items-center justify-between bg-stone-950/40 border border-stone-800/60 rounded-sm px-3 py-2 text-sm">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <span className="text-stone-500 tabular-nums text-xs w-10 flex-shrink-0">{formatTime(e.time)}</span>
+                    <span className="text-amber-100 font-semibold truncate">{e.playerName}</span>
+                    <span className="text-stone-500 text-xs whitespace-nowrap">{AUDIT_LABELS[e.type] || e.type}</span>
+                  </div>
+                  <div className="flex items-center gap-3 flex-shrink-0">
+                    {!isNeutral && (
+                      <span className={`font-bold ${isNeg ? 'text-red-400' : 'text-emerald-400'}`} style={{fontFamily: '"Frank Ruhl Libre", serif'}} dir="ltr">
+                        {isNeg ? '−' : '+'}₪{Math.abs(e.amount).toLocaleString()}
+                      </span>
+                    )}
+                    <span className="text-stone-600 text-xs w-16 text-left">סה"כ ₪{(e.total ?? 0).toLocaleString()}</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {ordered.length > AUDIT_PREVIEW && (
+          <button
+            onClick={() => setAuditExpanded(!auditExpanded)}
+            className="w-full mt-2 text-xs text-stone-500 hover:text-amber-200 flex items-center justify-center gap-1 py-1"
+          >
+            {auditExpanded ? <>הצג פחות <ChevronUp size={14} /></> : <>הצג הכל ({ordered.length}) <ChevronDown size={14} /></>}
+          </button>
+        )}
+      </div>
+    );
+  };
 
   if (loading) {
     return <div className="min-h-screen bg-stone-950 flex items-center justify-center text-amber-100">טוען...</div>;
@@ -371,7 +528,7 @@ export default function PokerNight() {
             </div>
 
             <button
-              onClick={() => setStage('game')}
+              onClick={startGame}
               disabled={players.length < 2}
               className="w-full bg-gradient-to-b from-amber-700 to-amber-800 hover:from-amber-600 hover:to-amber-700 disabled:from-stone-800 disabled:to-stone-900 disabled:text-stone-600 text-amber-50 py-4 rounded-sm font-semibold tracking-wide shadow-lg shadow-amber-900/50 border border-amber-600/30 disabled:border-stone-700 transition flex items-center justify-center gap-2"
             >
@@ -487,13 +644,6 @@ export default function PokerNight() {
                             </button>
                           )}
                           <button
-                            onClick={() => addBuyIn(p.id, defaultBuyIn)}
-                            className="bg-gradient-to-b from-amber-700 to-amber-800 hover:from-amber-600 hover:to-amber-700 text-amber-50 px-4 h-10 rounded-sm font-semibold flex items-center gap-1 transition shadow-md border border-amber-600/30"
-                          >
-                            <Plus size={16} />
-                            ₪{defaultBuyIn}
-                          </button>
-                          <button
                             onClick={() => {
                               setCustomBuyInOpen(isCustomOpen ? null : p.id);
                               setCustomBuyInAmount('');
@@ -514,6 +664,22 @@ export default function PokerNight() {
                         </button>
                       )}
                     </div>
+
+                    {/* כפתורי הוספה מהירה */}
+                    {!isLeft && (
+                      <div className="mt-3 grid grid-cols-4 gap-2">
+                        {QUICK_AMOUNTS(defaultBuyIn).map(amt => (
+                          <button
+                            key={amt}
+                            onClick={() => addBuyIn(p.id, amt)}
+                            className="bg-gradient-to-b from-amber-700 to-amber-800 hover:from-amber-600 hover:to-amber-700 active:from-amber-500 text-amber-50 h-11 rounded-sm font-semibold flex items-center justify-center gap-0.5 transition shadow-md border border-amber-600/30 text-sm"
+                          >
+                            <Plus size={14} />
+                            ₪{amt}
+                          </button>
+                        ))}
+                      </div>
+                    )}
 
                     {/* שורת סכום ידני */}
                     {isCustomOpen && !isLeft && (
@@ -572,6 +738,8 @@ export default function PokerNight() {
                 );
               })}
             </div>
+
+            {renderAuditLog()}
 
             <button
               onClick={() => setStage('cashout')}
@@ -892,6 +1060,8 @@ export default function PokerNight() {
                 </div>
               )}
             </div>
+
+            {renderAuditLog()}
 
             <div className="flex gap-3">
               <button
